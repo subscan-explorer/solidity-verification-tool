@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 )
 
 type IMetadata interface {
@@ -32,7 +33,11 @@ func (s *SolcMetadata) format() {
 	s.Compiler = nil
 	s.Version = nil
 	s.Settings.CompilationTarget = nil
-	s.Settings.OutputSelection = map[string]map[string]interface{}{"*": {"*": []string{"abi", "evm.bytecode", "evm.deployedBytecode"}}}
+	fields := []string{"abi", "evm.bytecode", "evm.deployedBytecode"}
+	if s.ResolcVersion == "" {
+		fields = append(fields, "storageLayout")
+	}
+	s.Settings.OutputSelection = map[string]map[string][]string{"*": {"*": fields}}
 }
 
 func (s *SolcMetadata) PickComplicationTarget() (string, string) {
@@ -98,9 +103,10 @@ type SolcOutput struct {
 }
 
 type SolcContract struct {
-	Abi      []any         `json:"abi"`
-	Evm      SolcEVMOutput `json:"evm"`
-	Metadata any           `json:"metadata,omitempty"`
+	StorageLayout json.RawMessage `json:"storageLayout,omitempty"`
+	Abi           []any           `json:"abi"`
+	Evm           SolcEVMOutput   `json:"evm"`
+	Metadata      any             `json:"metadata,omitempty"`
 }
 
 type SolcEVMOutput struct {
@@ -120,38 +126,29 @@ type ImmutableReference struct {
 	Length int `json:"length"`
 }
 
-func (s *SolcMetadata) recompileContract(_ context.Context, version string) (*SolcOutput, error) {
-	solcPath := filepath.Join(SolcManagerInstance.cacheDir, version)
-
-	cmd := exec.Command(solcPath, "--standard-json")
-
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+func (s *SolcMetadata) recompileContract(ctx context.Context, version string) (*SolcOutput, error) {
 	var result SolcOutput
 	result.CompileTarget, result.ContractName = s.PickComplicationTarget()
-	stdinPipe, err := cmd.StdinPipe()
-	if err != nil {
-		return nil, fmt.Errorf("create pipe fail: %v", err)
-	}
-
-	if err = cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start cmd fail %v", err)
-	}
-
-	if _, err = io.WriteString(stdinPipe, s.String()); err != nil {
+	var stdout bytes.Buffer
+	if err := runSolc(ctx, version, s.String(), &stdout); err != nil {
 		return nil, err
 	}
-	stdinPipe.Close()
-
-	if err = cmd.Wait(); err != nil {
-		return nil, err
-	}
-
-	if err = json.Unmarshal(stdoutBuf.Bytes(), &result); err != nil {
-		return nil, err
+	if err := json.Unmarshal(stdout.Bytes(), &result); err != nil {
+		return nil, fmt.Errorf("decode solc output: %w", err)
 	}
 	return &result, nil
+}
+
+func runSolc(ctx context.Context, version, input string, output io.Writer, flags ...string) error {
+	path := filepath.Join(SolcManagerInstance.cacheDir, version)
+	cmd := exec.CommandContext(ctx, path, append([]string{"--standard-json"}, flags...)...)
+	cmd.Env = []string{}
+	cmd.Stdin = strings.NewReader(input)
+	cmd.Stdout = output
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("compile contract: %w", err)
+	}
+	return nil
 }
 
 func BytecodeWithoutMetadata(code string) string {

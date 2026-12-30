@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -17,10 +18,11 @@ func init() {
 }
 
 func Test_SolcManager(t *testing.T) {
-	sm := NewSolcManager()
-
-	// Test EnsureVersion with a non-existent version
-	solcVersion := "v0.4.2+commit.af6afb04"
+	sm := &SolcManager{cacheDir: t.TempDir()}
+	solcVersion := testVersion
+	if err := os.WriteFile(filepath.Join(sm.cacheDir, solcVersion), []byte("cached"), 0755); err != nil {
+		t.Fatal(err)
+	}
 	err := sm.EnsureVersion(solcVersion)
 	if err != nil {
 		t.Errorf("EnsureVersion failed: %v", err)
@@ -75,9 +77,12 @@ func Test_compile(t *testing.T) {
 		t.Errorf("VerifyMetadata failed: %v", err)
 	}
 
-	_, err = input.recompileContract(ctx, solcVersion)
+	output, err := input.recompileContract(ctx, solcVersion)
 	if err != nil {
-		t.Errorf("compile failed: %v", err)
+		t.Fatalf("compile failed: %v", err)
+	}
+	if len(output.Contracts["contracts/new.sol"]["YourContract"].StorageLayout) == 0 {
+		t.Fatal("missing storageLayout in solc output")
 	}
 }
 
@@ -261,34 +266,45 @@ func Test_MultifileCompile(t *testing.T) {
 
 	output, err := metadata.recompileContract(context.Background(), solcVersion)
 	if err != nil {
-		t.Error(err)
+		t.Fatal(err)
 	}
 	if len(output.Contracts) == 0 {
 		t.Errorf("no contracts compiled")
 	}
 }
 
-// Test function for downloadSolc
-func Test_downloadSolc(t *testing.T) {
-	sm := NewSolcManager()
-	solcVersion := "v0.4.2+commit.af6afb04"
-	err := sm.downloadSolc(solcVersion)
-	if err != nil {
-		t.Errorf("downloadSolc failed: %v", err)
-	}
+type downloadTransport func(*http.Request) (*http.Response, error)
 
-	// Check if the file exists
-	solcFile := filepath.Join(sm.cacheDir, solcVersion)
-	if _, err := os.Stat(solcFile); os.IsNotExist(err) {
-		t.Errorf("solc file not found: %v", solcFile)
+func (fn downloadTransport) RoundTrip(r *http.Request) (*http.Response, error) { return fn(r) }
+
+func Test_downloadSolc(t *testing.T) {
+	original := http.DefaultClient
+	t.Cleanup(func() { http.DefaultClient = original })
+	status := http.StatusNotFound
+	http.DefaultClient = &http.Client{Transport: downloadTransport(func(r *http.Request) (*http.Response, error) {
+		if !strings.HasSuffix(r.URL.Path, testVersion) {
+			t.Fatalf("unexpected release %s", r.URL.Path)
+		}
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader("compiler"))}, nil
+	})}
+	sm := &SolcManager{cacheDir: t.TempDir()}
+	file := filepath.Join(sm.cacheDir, testVersion)
+	if err := sm.EnsureVersion(testVersion); err == nil {
+		t.Fatal("expected missing release to fail")
 	}
-	// check file chmod
-	fileInfo, err := os.Stat(solcFile)
+	if _, err := os.Stat(file); !os.IsNotExist(err) {
+		t.Fatal("HTTP error was cached as compiler")
+	}
+	status = http.StatusOK
+	if err := sm.EnsureVersion(testVersion); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(file)
 	if err != nil {
-		t.Errorf("stat solc file failed: %v", err)
+		t.Fatal(err)
 	}
-	if fileInfo.Mode() != 0755 {
-		t.Errorf("solc file mode not 0755")
+	if info.Mode().Perm() != 0755 || info.Size() != 8 {
+		t.Fatalf("invalid download: %v", info)
 	}
 }
 
@@ -318,6 +334,9 @@ func Test_verificationHandler(t *testing.T) {
 	}
 	if resp.VerifiedStatus != mismatch && resp.VerifiedStatus != perfect || resp.VerifiedStatus == partial {
 		t.Errorf("verification status not match")
+	}
+	if len(resp.StorageLayout) != 0 {
+		t.Error("mismatched bytecode returned a layout")
 	}
 	if resp.Message != "bytecode mismatch" {
 		t.Errorf("resp message should be bytecode mismatch")
