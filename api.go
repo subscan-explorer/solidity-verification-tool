@@ -30,13 +30,14 @@ type VerificationRequest struct {
 }
 
 type VerificationResponse struct {
-	VerifiedStatus         string        `json:"verified_status"`
-	Message                string        `json:"message"`
-	Abi                    []interface{} `json:"abi,omitempty"`
-	CreationBytecodeLength int           `json:"creation_bytecode_length"`
-	ReviveVersion          string        `json:"revive_version,omitempty"`
-	ContractName           string        `json:"contract_name,omitempty"`
-	ConstructorArguments   string        `json:"constructor_arguments,omitempty"`
+	StorageLayout          json.RawMessage `json:"storageLayout,omitempty"`
+	VerifiedStatus         string          `json:"verified_status"`
+	Message                string          `json:"message"`
+	Abi                    []interface{}   `json:"abi,omitempty"`
+	CreationBytecodeLength int             `json:"creation_bytecode_length"`
+	ReviveVersion          string          `json:"revive_version,omitempty"`
+	ContractName           string          `json:"contract_name,omitempty"`
+	ConstructorArguments   string          `json:"constructor_arguments,omitempty"`
 }
 
 // https://ardislu.dev/solc-standard-json-input-from-metadata
@@ -60,7 +61,7 @@ func verificationHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	if err := SolcManagerInstance.EnsureVersion(req.CompilerVersion); err != nil {
+	if err := SolcManagerInstance.ensureVersion(ctx, req.CompilerVersion); err != nil {
 		respondError(w, err)
 		return
 	}
@@ -101,12 +102,17 @@ func verificationHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	matched := compiledOutput.Contracts[compiledOutput.CompileTarget][compiledOutput.ContractName]
+	if _, isEVM := inputJson.(*SolcMetadata); !isEVM {
+		matched.StorageLayout = nil
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(VerificationResponse{VerifiedStatus: verified.Status,
 		Message:                "ok",
-		Abi:                    compiledOutput.Contracts[compiledOutput.CompileTarget][compiledOutput.ContractName].Abi,
-		CreationBytecodeLength: len(compiledOutput.Contracts[compiledOutput.CompileTarget][compiledOutput.ContractName].Evm.Bytecode.Object),
+		StorageLayout:          matched.StorageLayout,
+		Abi:                    matched.Abi,
+		CreationBytecodeLength: len(matched.Evm.Bytecode.Object),
 		ReviveVersion:          compiledOutput.ReviveVersion,
 		ContractName:           compiledOutput.ContractName,
 		ConstructorArguments:   verified.ConstructorArgs,

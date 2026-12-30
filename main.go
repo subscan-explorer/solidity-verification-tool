@@ -24,6 +24,7 @@ func main() {
 
 	var server = func() {
 		http.HandleFunc("/verify", verificationHandler)
+		http.HandleFunc("POST /storage-layout", storageLayoutHandler)
 		util.Logger().Info("Server started on :8081")
 		log.Fatal(http.ListenAndServe(":8081", nil))
 	}

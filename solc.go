@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sync"
+	"time"
 	"verify-golang/util"
 )
 
@@ -30,7 +32,12 @@ func NewSolcManager() *SolcManager {
 	return &SolcManager{cacheDir: staticDir}
 }
 
+// EnsureVersion makes an exact compiler version available in the local cache.
 func (sm *SolcManager) EnsureVersion(version string) error {
+	return sm.ensureVersion(context.Background(), version)
+}
+
+func (sm *SolcManager) ensureVersion(ctx context.Context, version string) error {
 	if _, ok := sm.versions.Load(version); ok {
 		return nil
 	}
@@ -42,7 +49,7 @@ func (sm *SolcManager) EnsureVersion(version string) error {
 	}
 
 	util.Logger().Info(fmt.Sprintf("Start Downloading solc bin %s", version))
-	if err := sm.downloadSolc(version); err != nil {
+	if err := sm.downloadSolc(ctx, version); err != nil {
 		return err
 	}
 	sm.versions.Store(version, versionDir)
@@ -55,7 +62,9 @@ const (
 	GithubSolcRepoMacos = "https://github.com/argotorg/solc-bin/raw/gh-pages/macosx-amd64/solc-macosx-amd64-"
 )
 
-func (sm *SolcManager) downloadSolc(version string) error {
+// Only publish complete downloads. A concurrent layout request can share the
+// compiler cache with verification while a new release is being installed.
+func (sm *SolcManager) downloadSolc(ctx context.Context, version string) error {
 	repo := GithubSolcRepoLinux
 	if runtime.GOOS == "darwin" {
 		repo = GithubSolcRepoMacos
@@ -64,20 +73,42 @@ func (sm *SolcManager) downloadSolc(version string) error {
 	url := fmt.Sprintf("%s%s", repo, version)
 
 	util.Logger().Info(fmt.Sprintf("Downloading solc from %s", url))
-	resp, err := http.Get(url)
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return err
+		return fmt.Errorf("build compiler download: %w", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("download compiler: %w", err)
 	}
 	defer resp.Body.Close()
-
-	solcFile := filepath.Join(sm.cacheDir, version)
-	out, err := os.Create(solcFile)
-	if err != nil {
-		return err
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download compiler: HTTP %d", resp.StatusCode)
 	}
-	_ = out.Chmod(0755)
-	defer out.Close()
-
-	_, err = io.Copy(out, resp.Body)
-	return err
+	out, err := os.CreateTemp(sm.cacheDir, ".solc-*")
+	if err != nil {
+		return fmt.Errorf("create compiler file: %w", err)
+	}
+	defer os.Remove(out.Name())
+	const limit = 64 << 20
+	n, copyErr := io.Copy(out, io.LimitReader(resp.Body, limit+1))
+	closeErr := out.Close()
+	if copyErr != nil {
+		return fmt.Errorf("write compiler: %w", copyErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("close compiler: %w", closeErr)
+	}
+	if n == 0 || n > limit {
+		return fmt.Errorf("invalid compiler size %d", n)
+	}
+	if err := os.Chmod(out.Name(), 0755); err != nil {
+		return fmt.Errorf("mark compiler executable: %w", err)
+	}
+	if err := os.Rename(out.Name(), filepath.Join(sm.cacheDir, version)); err != nil {
+		return fmt.Errorf("cache compiler: %w", err)
+	}
+	return nil
 }
